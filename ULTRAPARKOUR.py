@@ -1761,7 +1761,7 @@ def cybergrind_dongusu():
 MP_PORT = 5555
 MP_MOD = "duello"  # "duello" veya "futbol" — oda kurarken belirlenir, katılan kişi otomatik miras alır
 KULLANICI_ADI = "Oyuncu"  # Çevrimiçi ekranından değiştirilebilir, can barının üstünde gösterilir
-MP_PROTOKOL_SURUMU = 2  # Relay sunucuyla uyumluluk kontrolü — sunucu ile eşleşmezse bağlanamaz
+MP_PROTOKOL_SURUMU = 3  # Relay sunucuyla uyumluluk kontrolü — sunucu ile eşleşmezse bağlanamaz (N-kişilik lobi ile arttı)
 
 # --- İNTERNET (RELAY) AYARLARI ---
 # Kendi relay sunucunu (relay_server.py) bir yere kurunca, buraya onun adresini yaz.
@@ -2064,8 +2064,14 @@ def _relay_ham_baglan():
     return ham_soket
 
 def _mp_oda_kur_baglan(oda_adi, sifre, mod):
-    """'ODA OLUŞTUR' onaylanınca çağrılır: sunucuya bağlanır, odayı kurar, rakip bekler."""
+    """'ODA OLUŞTUR' onaylanınca çağrılır: sunucuya bağlanır, odayı kurar.
+    FUTBOL: eskisi gibi tek rakip bekler, katılınca otomatik başlar.
+    DÜELLO: N-kişilik lobi ekranına yönlendirir (_mp_duello_lobi_kur)."""
     global MP_MOD
+    if mod == "duello":
+        _mp_duello_lobi_kur(oda_adi, sifre, kurucu=True)
+        return
+
     kutu_b = {"durum": "baglaniyor", "is_host": None, "hata": None, "soket": None, "rakip_adi": "RAKİP"}
 
     def calis():
@@ -2126,6 +2132,138 @@ def _mp_oda_kur_baglan(oda_adi, sifre, mod):
             return
         scanline_ciz(); ekrani_guncelle(); saat.tick(30)
 
+
+def _mp_duello_lobi_kur(oda_adi, sifre, kurucu, soket_devral=None, baslangic_indeks=None, baslangic_adlar=None):
+    """DÜELLO modu için 2-4 kişilik lobi ekranı. kurucu=True ise 'ODA OLUŞTUR'dan,
+    kurucu=False ise 'ODALARI ARA'dan (soket_devral ile zaten bağlı bir soket) gelinir.
+    Kurucu, katılan herkesi canlı listede görüp istediği an BAŞLAT'a basar."""
+    global MP_MOD
+    kutu_b = {"durum": "baglaniyor" if soket_devral is None else "lobi", "hata": None,
+              "soket": soket_devral, "kendi_indeks": (0 if kurucu else baslangic_indeks),
+              "adlar": ([KULLANICI_ADI] if kurucu else (baslangic_adlar or [])), "maks_oyuncu": 4, "min_baslat": 2,
+              "basladi": False}
+
+    def calis():
+        try:
+            if soket_devral is None:
+                soket = _relay_ham_baglan()
+                kutu_b["soket"] = soket
+                soket.sendall((json.dumps({"t": "oda_kur", "oda_adi": oda_adi, "sifre": sifre,
+                                            "mod": "duello", "kullanici_adi": KULLANICI_ADI,
+                                            "surum": MP_PROTOKOL_SURUMU}) + "\n").encode())
+            else:
+                soket = soket_devral
+            dosya = soket.makefile('r')
+            for satir in dosya:
+                try: veri = json.loads(satir.strip())
+                except Exception: continue
+                sm = veri.get("sys")
+                if sm == "bekliyor":
+                    kutu_b["kendi_indeks"] = veri.get("kendi_indeks", 0)
+                    kutu_b["durum"] = "lobi"
+                elif sm == "katildin":
+                    kutu_b["kendi_indeks"] = veri.get("kendi_indeks", 0)
+                    kutu_b["durum"] = "lobi"
+                elif sm == "surum_uyumsuz":
+                    kutu_b["hata"] = (f"Oyun sürümün güncel değil (senin: {veri.get('sizin_surumu','?')}, "
+                                       f"gereken: {veri.get('sunucu_surumu','?')}). Lütfen en güncel "
+                                       f"ULTRAPARKOUR.py dosyasını indirip tekrar dene.")
+                    return
+                elif sm == "oda_var": kutu_b["hata"] = "Bu isimde bir oda zaten var, başka bir isim dene."; return
+                elif sm == "oda_yok": kutu_b["hata"] = "Bu oda artık yok (kapanmış olabilir)."; return
+                elif sm == "doldu": kutu_b["hata"] = "Bu oda dolu ya da maç çoktan başlamış."; return
+                elif sm == "sifre_yanlis": kutu_b["hata"] = "Şifre yanlış."; return
+                elif sm == "hata": kutu_b["hata"] = veri.get("mesaj", "Bilinmeyen hata"); return
+                elif sm == "lobi_guncelle":
+                    kutu_b["adlar"] = veri.get("adlar", [])
+                    kutu_b["maks_oyuncu"] = veri.get("maks_oyuncu", 4)
+                    kutu_b["min_baslat"] = veri.get("min_baslat", 2)
+                elif sm == "mac_basladi":
+                    kutu_b["adlar"] = veri.get("adlar", kutu_b["adlar"])
+                    kutu_b["basladi"] = True
+                    return
+                elif sm == "rakip_ayrildi":
+                    kutu_b["hata"] = f"{veri.get('ayrilan_ad','Bir oyuncu')} ayrıldı, bağlantı kesildi."
+                    return
+        except Exception as e:
+            kutu_b["hata"] = str(e)
+
+    threading.Thread(target=calis, daemon=True).start()
+
+    while True:
+        ekran.fill(SIYAH); fare = fare_konumu()
+        baslik = font_buton.render(f"LOBİ: {oda_adi}", True, SARI)
+        ekran.blit(baslik, (EN//2 - baslik.get_width()//2, 50))
+
+        durum = kutu_b["durum"]
+        if durum == "baglaniyor":
+            m = font_ui.render("Sunucuya bağlanılıyor...", True, TURKUAZ)
+            ekran.blit(m, (EN//2 - m.get_width()//2, 200))
+        else:
+            adlar = kutu_b["adlar"]
+            maks = kutu_b["maks_oyuncu"]
+            alt_baslik = font_ui.render(f"Oyuncular ({len(adlar)}/{maks}):", True, GRI)
+            ekran.blit(alt_baslik, (EN//2 - alt_baslik.get_width()//2, 110))
+            y = 140
+            for i, ad in enumerate(adlar):
+                etiket = ad + ("  (KURUCU)" if i == 0 else "")
+                renk = SARI if i == kutu_b["kendi_indeks"] else BEYAZ
+                t = font_buton.render(etiket, True, renk)
+                ekran.blit(t, (EN//2 - t.get_width()//2, y))
+                y += 34
+            for _ in range(maks - len(adlar)):
+                bos = font_ui.render("— boş —", True, GRI)
+                ekran.blit(bos, (EN//2 - bos.get_width()//2, y))
+                y += 34
+
+            y += 20
+            if kurucu:
+                baslat_aktif = len(adlar) >= kutu_b["min_baslat"]
+                btn_baslat = pygame.Rect(EN//2 - 110, y, 220, 46)
+                if baslat_aktif:
+                    hov = btn_baslat.collidepoint(fare); c = SARI if hov else YESIL
+                else:
+                    c = GRI
+                pygame.draw.rect(ekran, c, btn_baslat, 2)
+                bt = font_buton.render("BAŞLAT", True, c)
+                ekran.blit(bt, (btn_baslat.centerx - bt.get_width()//2, btn_baslat.centery - 11))
+                if not baslat_aktif:
+                    uy = font_ui.render(f"En az {kutu_b['min_baslat']} kişi gerekli", True, GRI)
+                    ekran.blit(uy, (EN//2 - uy.get_width()//2, y + 54))
+            else:
+                bt = font_ui.render("Kurucunun maçı başlatması bekleniyor...", True, TURKUAZ)
+                ekran.blit(bt, (EN//2 - bt.get_width()//2, y + 10))
+
+        ekran.blit(font_ui.render("ESC: İptal", True, GRI), (EN//2 - 40, BOY - 40))
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT: pygame.quit(); sys.exit()
+            if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+                try:
+                    if kutu_b["soket"]: kutu_b["soket"].close()
+                except Exception: pass
+                return
+            if event.type == pygame.MOUSEBUTTONDOWN and kurucu and durum != "baglaniyor":
+                adlar = kutu_b["adlar"]
+                if len(adlar) >= kutu_b["min_baslat"]:
+                    btn_baslat = pygame.Rect(EN//2 - 110, 140 + len(adlar) * 34 + (kutu_b["maks_oyuncu"] - len(adlar)) * 34 + 20, 220, 46)
+                    if btn_baslat.collidepoint(fare):
+                        try:
+                            kutu_b["soket"].sendall((json.dumps({"t": "mac_baslat"}) + "\n").encode())
+                        except Exception:
+                            pass
+
+        if kutu_b["hata"]:
+            hata_goster(kutu_b["hata"]); return
+        if kutu_b["basladi"]:
+            soket = kutu_b["soket"]; soket.settimeout(None)
+            MP_MOD = "duello"
+            duello_pvp_dongusu(soket, kutu_b["kendi_indeks"], kutu_b["adlar"])
+            return
+
+        scanline_ciz(); ekrani_guncelle(); saat.tick(30)
+
+
 def mp_oda_olustur_ekrani():
     oda_adi_deger = [""]
     sifre_deger = [""]
@@ -2164,8 +2302,8 @@ def mp_oda_olustur_ekrani():
             ip = font_ui.render("Şifre kutucuğu boş bırakılırsa isteyen herkes katılabilir.", True, SARI)
             ekran.blit(ip, (EN//2 - ip.get_width()//2, ikon_merkez[1] + 16))
 
-        btn_mod = pygame.Rect(EN//2 - 100, 275, 200, 34)
-        mod_yazi = "MOD: DÜELLO" if mod_secim[0] == "duello" else "MOD: FUTBOL ⚽"
+        btn_mod = pygame.Rect(EN//2 - 130, 275, 260, 34)
+        mod_yazi = "MOD: DÜELLO (2-4 KİŞİ)" if mod_secim[0] == "duello" else "MOD: FUTBOL ⚽ (2 KİŞİ)"
         mod_renk = SARI if btn_mod.collidepoint(fare) else (TURKUAZ if mod_secim[0] == "duello" else YESIL)
         pygame.draw.rect(ekran, mod_renk, btn_mod, 2)
         mt = font_buton.render(mod_yazi, True, mod_renk)
@@ -2215,9 +2353,11 @@ def mp_oda_olustur_ekrani():
         scanline_ciz(); ekrani_guncelle(); saat.tick(30)
 
 def _mp_oda_katil_baglan(oda_adi, sifre):
-    """Listeden bir odaya katılma onaylanınca çağrılır."""
-    global MP_MOD
-    kutu_b = {"durum": "baglaniyor", "is_host": None, "hata": None, "soket": None, "mod": "duello", "rakip_adi": "RAKİP"}
+    """Listeden bir odaya katılma onaylanınca çağrılır. Sunucudan gelen ilk anlamlı
+    yanıta göre modu öğrenip uygun akışa (futbol: eski tek-rakip akışı, düello:
+    N-kişilik lobi ekranı) SOKETİ DEVREDER — aynı soketi iki thread okumasın diye
+    bu fonksiyonun kendi thread'i, devrettikten hemen sonra durur."""
+    kutu_b = {"durum": "baglaniyor", "hata": None, "soket": None, "sonuc": None}
 
     def calis():
         try:
@@ -2236,13 +2376,13 @@ def _mp_oda_katil_baglan(oda_adi, sifre):
                                        f"ULTRAPARKOUR.py dosyasını indirip tekrar dene.")
                     return
                 elif sm == "oda_yok": kutu_b["hata"] = "Bu oda artık yok (kapanmış olabilir)."; return
-                elif sm == "doldu": kutu_b["hata"] = "Bu oda dolu (2 kişi)."; return
+                elif sm == "doldu": kutu_b["hata"] = "Bu oda dolu ya da maç çoktan başlamış."; return
                 elif sm == "sifre_yanlis": kutu_b["hata"] = "Şifre yanlış."; return
-                elif sm == "hazir":
-                    kutu_b["is_host"] = veri.get("host", False)
-                    kutu_b["mod"] = veri.get("mod", "duello")
-                    kutu_b["rakip_adi"] = veri.get("rakip_adi", "RAKİP")
-                    kutu_b["durum"] = "hazir"
+                elif sm == "hazir":  # FUTBOL: eski akış, anında başlar
+                    kutu_b["sonuc"] = ("futbol", veri)
+                    return
+                elif sm == "katildin":  # DÜELLO: lobiye devredilecek
+                    kutu_b["sonuc"] = ("duello", veri)
                     return
         except Exception as e:
             kutu_b["hata"] = str(e)
@@ -2265,10 +2405,17 @@ def _mp_oda_katil_baglan(oda_adi, sifre):
 
         if kutu_b["hata"]:
             hata_goster(kutu_b["hata"]); return
-        if kutu_b["durum"] == "hazir":
-            soket = kutu_b["soket"]; soket.settimeout(None)
-            MP_MOD = kutu_b["mod"]
-            mp_dongusu_baslat(soket, kutu_b["is_host"], kutu_b["rakip_adi"])
+        if kutu_b["sonuc"]:
+            tur, veri = kutu_b["sonuc"]
+            soket = kutu_b["soket"]
+            if tur == "futbol":
+                global MP_MOD
+                soket.settimeout(None)
+                MP_MOD = "futbol"
+                mp_dongusu_baslat(soket, veri.get("host", False), veri.get("rakip_adi", "RAKİP"))
+            else:
+                _mp_duello_lobi_kur(oda_adi, sifre, kurucu=False, soket_devral=soket,
+                                     baslangic_indeks=veri.get("kendi_indeks", 1), baslangic_adlar=[])
             return
         scanline_ciz(); ekrani_guncelle(); saat.tick(30)
 
@@ -2323,7 +2470,8 @@ def mp_odalari_ara_ekrani():
                 pygame.draw.rect(ekran, (SARI if hov else BEYAZ), r, 2)
                 kilit = "🔒" if oda.get("sifreli") else ""
                 mod_kisa = "DÜELLO" if oda.get("mod") == "duello" else "FUTBOL"
-                yazi = f"{oda.get('ad','?')}  [{mod_kisa}]  Host: {oda.get('host','?')} {kilit}"
+                sayac = f"{oda.get('oyuncu_sayisi', 1)}/{oda.get('maks_oyuncu', 2)}"
+                yazi = f"{oda.get('ad','?')}  [{mod_kisa} {sayac}]  Host: {oda.get('host','?')} {kilit}"
                 t = font_ui.render(yazi, True, (SARI if hov else BEYAZ))
                 ekran.blit(t, (r.x + 12, r.centery - 8))
                 ekran.blit(font_buton.render("KATIL", True, TURKUAZ), (r.right - 90, r.centery - 11))
@@ -2396,56 +2544,80 @@ def mp_odalari_ara_ekrani():
         scanline_ciz(); ekrani_guncelle(); saat.tick(30)
 
 def yerel_mp_ayar_ekrani():
-    """Yerel (aynı PC) 2 kişilik mod öncesi ayar ekranı: DÜELLO/FUTBOL ve
-    KLAVYE+GAMEPAD / GAMEPAD+GAMEPAD seçimi yapılır."""
+    """Yerel (aynı PC) mod öncesi ayar ekranı: DÜELLO (2-4 kişi, PvP) / FUTBOL (2 kişi),
+    oyuncu sayısı ve KLAVYE+GAMEPAD / GAMEPAD+GAMEPAD kontrol şeması seçimi yapılır."""
     mod = ["duello"]
     sema = ["kb_gp"]
+    oyuncu_sayisi = [2]
     while True:
         ekran.fill(SIYAH); fare = fare_konumu()
-        baslik = font_buton.render("YEREL 2 KİŞİLİK", True, YESIL)
-        ekran.blit(baslik, (EN//2 - baslik.get_width()//2, 60))
+        baslik = font_buton.render("YEREL MULTİPLAYER", True, YESIL)
+        ekran.blit(baslik, (EN//2 - baslik.get_width()//2, 40))
 
-        btn_mod = pygame.Rect(EN//2 - 130, 140, 260, 44)
-        mod_yazi = "MOD: DÜELLO" if mod[0] == "duello" else "MOD: FUTBOL ⚽"
+        btn_mod = pygame.Rect(EN//2 - 150, 100, 300, 40)
+        mod_yazi = "MOD: DÜELLO (PvP)" if mod[0] == "duello" else "MOD: FUTBOL ⚽ (2 Kişi)"
         mod_renk = SARI if btn_mod.collidepoint(fare) else (TURKUAZ if mod[0] == "duello" else MOR)
         pygame.draw.rect(ekran, mod_renk, btn_mod, 2)
         mt = font_buton.render(mod_yazi, True, mod_renk)
-        ekran.blit(mt, (btn_mod.centerx - mt.get_width()//2, btn_mod.centery - 11))
+        ekran.blit(mt, (btn_mod.centerx - mt.get_width()//2, btn_mod.centery - 10))
 
-        btn_sema = pygame.Rect(EN//2 - 160, 210, 320, 44)
-        sema_yazi = "P1: KLAVYE+FARE   P2: GAMEPAD" if sema[0] == "kb_gp" else "P1: GAMEPAD 1   P2: GAMEPAD 2"
+        y = 155
+        if mod[0] == "duello":
+            oy_lbl = font_ui.render("Oyuncu Sayısı:", True, GRI)
+            ekran.blit(oy_lbl, (EN//2 - 140, y + 8))
+            btn_eksi = pygame.Rect(EN//2 + 10, y, 36, 36)
+            btn_sayi = pygame.Rect(EN//2 + 50, y, 50, 36)
+            btn_arti = pygame.Rect(EN//2 + 104, y, 36, 36)
+            for r, t in [(btn_eksi, "-"), (btn_arti, "+")]:
+                hov = r.collidepoint(fare); c = SARI if hov else BEYAZ
+                pygame.draw.rect(ekran, c, r, 2)
+                tt = font_buton.render(t, True, c)
+                ekran.blit(tt, (r.centerx - tt.get_width()//2, r.centery - 11))
+            pygame.draw.rect(ekran, BEYAZ, btn_sayi, 2)
+            st = font_buton.render(str(oyuncu_sayisi[0]), True, BEYAZ)
+            ekran.blit(st, (btn_sayi.centerx - st.get_width()//2, btn_sayi.centery - 11))
+            y += 50
+
+        btn_sema = pygame.Rect(EN//2 - 190, y, 380, 40)
+        if sema[0] == "kb_gp":
+            diger = ", ".join(f"P{i}: Gamepad{i-1}" for i in range(2, oyuncu_sayisi[0] + 1)) if mod[0] == "duello" else "P2: Gamepad"
+            sema_yazi = f"P1: KLAVYE+FARE   {diger}"
+        else:
+            sema_yazi = "  ".join(f"P{i}: Gamepad{i-1}" for i in range(1, (oyuncu_sayisi[0] if mod[0] == "duello" else 2) + 1))
         sema_renk = SARI if btn_sema.collidepoint(fare) else BEYAZ
         pygame.draw.rect(ekran, sema_renk, btn_sema, 2)
-        st = font_ui.render(sema_yazi, True, sema_renk)
-        ekran.blit(st, (btn_sema.centerx - st.get_width()//2, btn_sema.centery - 8))
+        st2 = font_ui.render(sema_yazi, True, sema_renk)
+        ekran.blit(st2, (btn_sema.centerx - st2.get_width()//2, btn_sema.centery - 8))
+        y += 55
 
+        gerekli_gamepad = (oyuncu_sayisi[0] if mod[0] == "duello" else 2) - (1 if sema[0] == "kb_gp" else 0)
         gp_sayisi = pygame.joystick.get_count()
         uyari = None
-        if sema[0] == "gp_gp" and gp_sayisi < 2:
-            uyari = f"En az 2 gamepad gerekli (şu an takılı: {gp_sayisi})"
-        elif sema[0] == "kb_gp" and gp_sayisi < 1:
-            uyari = "P2 için en az 1 gamepad gerekli (hiç takılı değil)"
+        if gp_sayisi < gerekli_gamepad:
+            uyari = f"En az {gerekli_gamepad} gamepad gerekli (şu an takılı: {gp_sayisi})"
         if uyari:
             uy = font_ui.render(uyari, True, PARLAK_KIRMIZI)
-            ekran.blit(uy, (EN//2 - uy.get_width()//2, 265))
+            ekran.blit(uy, (EN//2 - uy.get_width()//2, y)); y += 22
 
         aciklamalar = [
             "P1 (klavye): A/D hareket, W zıpla, F parry, 1/2/3 silah, fare nişan+sol tık ateş",
             "Gamepad: sol stick hareket, A zıpla, sağ stick nişan, RT ateş, LB/RB silah, Y parry",
         ]
-        y = 310
+        y += 8
         for s in aciklamalar:
             t = font_ui.render(s, True, GRI)
-            ekran.blit(t, (EN//2 - t.get_width()//2, y)); y += 22
+            ekran.blit(t, (EN//2 - t.get_width()//2, y)); y += 20
 
-        btn_baslat = pygame.Rect(EN//2 - 110, 400, 220, 48)
+        y += 15
+        btn_baslat = pygame.Rect(EN//2 - 110, y, 220, 46)
         baslat_aktif = not uyari
         b_renk = (SARI if btn_baslat.collidepoint(fare) else YESIL) if baslat_aktif else GRI
         pygame.draw.rect(ekran, b_renk, btn_baslat, 2)
         bt = font_buton.render("BAŞLAT", True, b_renk)
         ekran.blit(bt, (btn_baslat.centerx - bt.get_width()//2, btn_baslat.centery - 11))
+        y += 56
 
-        btn_geri = pygame.Rect(EN//2 - 100, 470, 200, 40)
+        btn_geri = pygame.Rect(EN//2 - 100, y, 200, 40)
         hov_geri = btn_geri.collidepoint(fare); c_geri = SARI if hov_geri else GRI
         pygame.draw.rect(ekran, c_geri, btn_geri, 2)
         gt = font_buton.render("GERİ", True, c_geri)
@@ -2458,244 +2630,250 @@ def yerel_mp_ayar_ekrani():
             if event.type == pygame.MOUSEBUTTONDOWN:
                 if btn_mod.collidepoint(fare):
                     mod[0] = "futbol" if mod[0] == "duello" else "duello"
+                if mod[0] == "duello":
+                    if btn_eksi.collidepoint(fare): oyuncu_sayisi[0] = max(2, oyuncu_sayisi[0] - 1)
+                    if btn_arti.collidepoint(fare): oyuncu_sayisi[0] = min(4, oyuncu_sayisi[0] + 1)
                 if btn_sema.collidepoint(fare):
                     sema[0] = "gp_gp" if sema[0] == "kb_gp" else "kb_gp"
                 if btn_geri.collidepoint(fare):
                     return
                 if baslat_aktif and btn_baslat.collidepoint(fare):
                     if mod[0] == "duello":
-                        yerel_duello_dongusu(sema[0])
+                        yerel_duello_pvp_dongusu(sema[0], oyuncu_sayisi[0])
                     else:
                         yerel_futbol_dongusu(sema[0])
                     return
         scanline_ciz(); ekrani_guncelle()
 
-def yerel_duello_dongusu(sema):
-    """Aynı bilgisayarda, tek pencerede 2 kişilik düello. Ağ bağlantısı YOK — her iki
-    oyuncu da aynı süreçte, aynı ekranda simüle ediliyor.
-    sema: 'kb_gp' -> P1 klavye+fare, P2 gamepad(0) | 'gp_gp' -> P1 gamepad(0), P2 gamepad(1)."""
+def yerel_duello_pvp_dongusu(sema, oyuncu_sayisi):
+    """Aynı bilgisayarda, tek pencerede 2-4 kişilik PvP düello. Ağ bağlantısı YOK — hepsi
+    aynı süreçte, aynı ekranda simüle ediliyor; çarpışmalar doğrudan (mesajsız) kontrol edilir.
+    sema: 'kb_gp' -> P1 klavye+fare, diğerleri gamepad(0..) | 'gp_gp' -> hepsi gamepad(0..)."""
     global shake_amount
-    p1_gp_idx = None if sema == "kb_gp" else 0
-    p2_gp_idx = 0 if sema == "kb_gp" else 1
 
     zemin = pygame.Rect(0, 550, EN, 50)
-    platformlar = [zemin, pygame.Rect(150, 400, 180, 20), pygame.Rect(470, 400, 180, 20), pygame.Rect(325, 280, 150, 20)]
+    platformlar = [zemin, pygame.Rect(90, 420, 160, 20), pygame.Rect(550, 420, 160, 20),
+                   pygame.Rect(300, 320, 200, 20), pygame.Rect(60, 220, 140, 20), pygame.Rect(600, 220, 140, 20)]
 
-    def yeni_oyuncu_durumu(x):
-        return {
-            'rect': pygame.Rect(x, 500, 30, 30), 'y_hiz': 0, 'yerde': False,
-            'son_ziplama': 0, 'can': 100, 'silah': "tabanca", 'son_ates': 0,
-            'mermiler': [], 'gp_zipla_onceki': False, 'gp_parry_onceki': False,
-            'gp_lb_onceki': False, 'gp_rb_onceki': False,
-        }
-
-    p1 = yeni_oyuncu_durumu(100)
-    p2 = yeni_oyuncu_durumu(EN - 130)
+    renkler_havuzu = [YESIL, TURKUAZ, MOR, SARI]
     silah_beklemeleri = {"tabanca": 3, "taramali": 0.12, "pompali": 1.1}
     SILAH_SIRASI = ["tabanca", "taramali", "pompali"]
     parry_radius = 65
-    kazandi = None  # None: devam, 1: P1 kazandı, 2: P2 kazandı
+
+    def yeni_oyuncular():
+        oyuncular = []
+        for i in range(oyuncu_sayisi):
+            if sema == "kb_gp":
+                gp_idx = None if i == 0 else i - 1
+            else:
+                gp_idx = i
+            oyuncular.append({
+                'ad': f"P{i+1}", 'renk': renkler_havuzu[i % 4], 'gp_idx': gp_idx,
+                'rect': pygame.Rect(PVP_SPAWN_X[i % 4], 500, 30, 30), 'y_hiz': 0, 'yerde': False,
+                'son_ziplama': 0, 'can': 100, 'olu': False, 'silah': "tabanca", 'son_ates': 0,
+                'mermiler': [], 'gp_zipla_onceki': False, 'gp_ates_onceki': False,
+                'gp_parry_onceki': False, 'gp_lb_onceki': False, 'gp_rb_onceki': False,
+            })
+        return oyuncular
+
+    oyuncular = yeni_oyuncular()
+    kazandi = None  # None: devam, aksi halde kazanan oyuncunun sözlüğü
 
     muzik_cal("oyun1.mp3")
 
-    def ates_et(o, aci, karsi_taraf_adi):
-        cd_kalan = max(0, silah_beklemeleri.get(o['silah'], 3) - (time.time() - o['son_ates']))
-        if cd_kalan > 0: return
-        if o['silah'] == "tabanca":
-            o['mermiler'].append({'rect': pygame.Rect(o['rect'].centerx, o['rect'].centery, 10, 10),
-                                   'vx': math.cos(aci)*12, 'vy': math.sin(aci)*12, 'hasar': 10})
-            shake_amount = 5
-        elif o['silah'] == "pompali":
-            for sapma in (-0.28, -0.14, 0, 0.14, 0.28):
-                a2 = aci + sapma
-                o['mermiler'].append({'rect': pygame.Rect(o['rect'].centerx, o['rect'].centery, 8, 8),
-                                       'vx': math.cos(a2)*11, 'vy': math.sin(a2)*11, 'hasar': 6})
-            shake_amount = 14
-        else:  # taramali
-            o['mermiler'].append({'rect': pygame.Rect(o['rect'].centerx, o['rect'].centery, 8, 8),
-                                   'vx': math.cos(aci)*13, 'vy': math.sin(aci)*13, 'hasar': 4})
-            shake_amount = 3
-        o['son_ates'] = time.time()
-        if ses_atis: ses_atis.play()
-        parcacik_ekle(o['rect'].centerx, o['rect'].centery, TURKUAZ, 5)
-
     while True:
         su_an = time.time()
-        gp1 = gamepad_al(p1_gp_idx) if p1_gp_idx is not None else None
-        gp2 = gamepad_al(p2_gp_idx)
 
         for event in pygame.event.get():
             if event.type == pygame.QUIT: pygame.quit(); sys.exit()
             if event.type == pygame.KEYDOWN and event.key == pygame.K_F11: tam_ekran_ac_kapa()
             if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE: return
             if kazandi is not None and event.type == pygame.KEYDOWN and event.key == pygame.K_r:
-                p1 = yeni_oyuncu_durumu(100); p2 = yeni_oyuncu_durumu(EN - 130); kazandi = None
+                oyuncular = yeni_oyuncular(); kazandi = None
             if kazandi is None and sema == "kb_gp" and event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_w and su_an - p1['son_ziplama'] > 0.1:
-                    if p1['yerde']: p1['y_hiz'], p1['yerde'] = -15, False
-                    p1['son_ziplama'] = su_an
-                if event.key == pygame.K_1: p1['silah'] = "tabanca"
-                if event.key == pygame.K_2: p1['silah'] = "taramali"
-                if event.key == pygame.K_3: p1['silah'] = "pompali"
-                if event.key == pygame.K_f:
-                    for dm in p2['mermiler'][:]:
-                        mesafe = math.hypot(dm['rect'].centerx - p1['rect'].centerx, dm['rect'].centery - p1['rect'].centery)
-                        if mesafe <= parry_radius:
-                            p2['mermiler'].remove(dm)
-                            dm['vx'] *= -2.2; dm['vy'] *= -2.2; dm['hasar'] = 15
-                            p1['mermiler'].append(dm)
-                            shake_amount = 15
-                            parcacik_ekle(dm['rect'].centerx, dm['rect'].centery, SARI, 20)
-                            if ses_atis: ses_atis.play()
-                            break
-            if kazandi is None and sema == "kb_gp" and event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and p1['silah'] in ("tabanca", "pompali"):
-                aci = nisan_acisi(p1['rect'].centerx, p1['rect'].centery, None, 0, ham_fare=True)
-                ates_et(p1, aci, "P2")
+                p1 = oyuncular[0]
+                if not p1['olu']:
+                    if event.key == pygame.K_w and su_an - p1['son_ziplama'] > 0.1:
+                        if p1['yerde']: p1['y_hiz'], p1['yerde'] = -15, False
+                        p1['son_ziplama'] = su_an
+                    if event.key == pygame.K_1: p1['silah'] = "tabanca"
+                    if event.key == pygame.K_2: p1['silah'] = "taramali"
+                    if event.key == pygame.K_3: p1['silah'] = "pompali"
+                    if event.key == pygame.K_f:
+                        for hedef in oyuncular:
+                            if hedef is p1 or hedef['olu']: continue
+                            for m in hedef['mermiler'][:]:
+                                mesafe = math.hypot(m['rect'].centerx - p1['rect'].centerx, m['rect'].centery - p1['rect'].centery)
+                                if mesafe <= parry_radius:
+                                    hedef['mermiler'].remove(m)
+                                    m['vx'] *= -2.2; m['vy'] *= -2.2; m['hasar'] = 15
+                                    p1['mermiler'].append(m)
+                                    shake_amount = 15
+                                    parcacik_ekle(m['rect'].centerx, m['rect'].centery, SARI, 20)
+                                    if ses_atis: ses_atis.play()
+                                    break
+            if kazandi is None and sema == "kb_gp" and event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                p1 = oyuncular[0]
+                if not p1['olu'] and p1['silah'] in ("tabanca", "pompali"):
+                    cd_kalan = max(0, silah_beklemeleri.get(p1['silah'], 3) - (su_an - p1['son_ates']))
+                    if cd_kalan == 0:
+                        aci = nisan_acisi(p1['rect'].centerx, p1['rect'].centery, None, 0, ham_fare=True)
+                        if p1['silah'] == "tabanca":
+                            p1['mermiler'].append({'rect': pygame.Rect(p1['rect'].centerx, p1['rect'].centery, 10, 10),
+                                                    'vx': math.cos(aci)*12, 'vy': math.sin(aci)*12, 'hasar': 10})
+                            shake_amount = 5
+                        else:
+                            for sapma in (-0.28, -0.14, 0, 0.14, 0.28):
+                                a2 = aci + sapma
+                                p1['mermiler'].append({'rect': pygame.Rect(p1['rect'].centerx, p1['rect'].centery, 8, 8),
+                                                        'vx': math.cos(a2)*11, 'vy': math.sin(a2)*11, 'hasar': 6})
+                            shake_amount = 14
+                        p1['son_ates'] = su_an
+                        if ses_atis: ses_atis.play()
+                        parcacik_ekle(p1['rect'].centerx, p1['rect'].centery, TURKUAZ, 5)
 
         if kazandi is None:
-            # --- P1 kontrolü ---
-            if sema == "kb_gp":
-                tus = pygame.key.get_pressed()
-                if tus[pygame.K_a]: p1['rect'].x -= 5
-                if tus[pygame.K_d]: p1['rect'].x += 5
-            else:  # gp_gp: P1 de gamepad
-                zip_tetik, p1['gp_zipla_onceki'] = gamepad_ziplama_tetiklendi(gp1, p1['gp_zipla_onceki'])
-                if zip_tetik and su_an - p1['son_ziplama'] > 0.1:
-                    if p1['yerde']: p1['y_hiz'], p1['yerde'] = -15, False
-                    p1['son_ziplama'] = su_an
-                silah_yon, p1['gp_lb_onceki'], p1['gp_rb_onceki'] = gamepad_silah_degistir_tetiklendi(gp1, p1['gp_lb_onceki'], p1['gp_rb_onceki'])
-                if silah_yon != 0:
-                    idx = (SILAH_SIRASI.index(p1['silah']) + silah_yon) % len(SILAH_SIRASI)
-                    p1['silah'] = SILAH_SIRASI[idx]
-                parry_tetik, p1['gp_parry_onceki'] = gamepad_parry_tetiklendi(gp1, p1['gp_parry_onceki'])
-                if parry_tetik:
-                    for dm in p2['mermiler'][:]:
-                        mesafe = math.hypot(dm['rect'].centerx - p1['rect'].centerx, dm['rect'].centery - p1['rect'].centery)
-                        if mesafe <= parry_radius:
-                            p2['mermiler'].remove(dm)
-                            dm['vx'] *= -2.2; dm['vy'] *= -2.2; dm['hasar'] = 15
-                            p1['mermiler'].append(dm)
-                            shake_amount = 15
-                            parcacik_ekle(dm['rect'].centerx, dm['rect'].centery, SARI, 20)
-                            if ses_atis: ses_atis.play()
-                            break
-                cd_kalan = max(0, silah_beklemeleri.get(p1['silah'], 3) - (su_an - p1['son_ates']))
-                if gamepad_ates_basili(gp1) and p1['silah'] in ("tabanca", "pompali") and cd_kalan == 0:
-                    aci = nisan_acisi(p1['rect'].centerx, p1['rect'].centery, gp1, hedef=(p2['rect'].centerx, p2['rect'].centery))
-                    ates_et(p1, aci, "P2")
-                gp_hareket1 = gamepad_hareket_x(gp1)
-                if gp_hareket1 < 0: p1['rect'].x -= 5
-                if gp_hareket1 > 0: p1['rect'].x += 5
+            for i, o in enumerate(oyuncular):
+                if o['olu']: continue
+                klavye_mi = (sema == "kb_gp" and i == 0)
+                gp = gamepad_al(o['gp_idx']) if o['gp_idx'] is not None else None
 
-            if p1['silah'] == "taramali":
-                cd_kalan = max(0, silah_beklemeleri.get(p1['silah'], 3) - (su_an - p1['son_ates']))
-                basili = (sema == "kb_gp" and pygame.mouse.get_pressed()[0]) or gamepad_ates_basili(gp1)
-                if basili and cd_kalan == 0:
-                    aci = nisan_acisi(p1['rect'].centerx, p1['rect'].centery, gp1 if sema != "kb_gp" else None, 0, ham_fare=(sema == "kb_gp"), hedef=(p2['rect'].centerx, p2['rect'].centery))
-                    ates_et(p1, aci, "P2")
+                if not klavye_mi:
+                    zip_tetik, o['gp_zipla_onceki'] = gamepad_ziplama_tetiklendi(gp, o['gp_zipla_onceki'])
+                    if zip_tetik and su_an - o['son_ziplama'] > 0.1:
+                        if o['yerde']: o['y_hiz'], o['yerde'] = -15, False
+                        o['son_ziplama'] = su_an
 
-            p1['rect'].x = max(0, min(EN - 30, p1['rect'].x))
-            p1['y_hiz'] += 0.8; p1['rect'].y += p1['y_hiz']
-            p1['yerde'] = False
-            for p in platformlar:
-                if p1['rect'].colliderect(p) and p1['y_hiz'] > 0:
-                    p1['rect'].bottom, p1['y_hiz'], p1['yerde'] = p.top, 0, True
-            if p1['rect'].y > BOY + 100: p1['rect'].x, p1['rect'].y, p1['y_hiz'] = 100, 500, 0
+                    silah_yon, o['gp_lb_onceki'], o['gp_rb_onceki'] = gamepad_silah_degistir_tetiklendi(gp, o['gp_lb_onceki'], o['gp_rb_onceki'])
+                    if silah_yon != 0:
+                        idx = (SILAH_SIRASI.index(o['silah']) + silah_yon) % len(SILAH_SIRASI)
+                        o['silah'] = SILAH_SIRASI[idx]
 
-            # --- P2 kontrolü (her zaman gamepad) ---
-            zip_tetik2, p2['gp_zipla_onceki'] = gamepad_ziplama_tetiklendi(gp2, p2['gp_zipla_onceki'])
-            if zip_tetik2 and su_an - p2['son_ziplama'] > 0.1:
-                if p2['yerde']: p2['y_hiz'], p2['yerde'] = -15, False
-                p2['son_ziplama'] = su_an
-            silah_yon2, p2['gp_lb_onceki'], p2['gp_rb_onceki'] = gamepad_silah_degistir_tetiklendi(gp2, p2['gp_lb_onceki'], p2['gp_rb_onceki'])
-            if silah_yon2 != 0:
-                idx = (SILAH_SIRASI.index(p2['silah']) + silah_yon2) % len(SILAH_SIRASI)
-                p2['silah'] = SILAH_SIRASI[idx]
-            parry_tetik2, p2['gp_parry_onceki'] = gamepad_parry_tetiklendi(gp2, p2['gp_parry_onceki'])
-            if parry_tetik2:
-                for dm in p1['mermiler'][:]:
-                    mesafe = math.hypot(dm['rect'].centerx - p2['rect'].centerx, dm['rect'].centery - p2['rect'].centery)
-                    if mesafe <= parry_radius:
-                        p1['mermiler'].remove(dm)
-                        dm['vx'] *= -2.2; dm['vy'] *= -2.2; dm['hasar'] = 15
-                        p2['mermiler'].append(dm)
-                        shake_amount = 15
-                        parcacik_ekle(dm['rect'].centerx, dm['rect'].centery, SARI, 20)
+                    parry_tetik, o['gp_parry_onceki'] = gamepad_parry_tetiklendi(gp, o['gp_parry_onceki'])
+                    if parry_tetik:
+                        for hedef in oyuncular:
+                            if hedef is o or hedef['olu']: continue
+                            for m in hedef['mermiler'][:]:
+                                mesafe = math.hypot(m['rect'].centerx - o['rect'].centerx, m['rect'].centery - o['rect'].centery)
+                                if mesafe <= parry_radius:
+                                    hedef['mermiler'].remove(m)
+                                    m['vx'] *= -2.2; m['vy'] *= -2.2; m['hasar'] = 15
+                                    o['mermiler'].append(m)
+                                    shake_amount = 15
+                                    parcacik_ekle(m['rect'].centerx, m['rect'].centery, SARI, 20)
+                                    if ses_atis: ses_atis.play()
+                                    break
+
+                    en_yakin, en_yakin_mesafe = None, None
+                    for hedef in oyuncular:
+                        if hedef is o or hedef['olu']: continue
+                        mesafe = math.hypot(hedef['rect'].centerx - o['rect'].centerx, hedef['rect'].centery - o['rect'].centery)
+                        if en_yakin_mesafe is None or mesafe < en_yakin_mesafe:
+                            en_yakin, en_yakin_mesafe = (hedef['rect'].centerx, hedef['rect'].centery), mesafe
+
+                    cd_kalan_gp = max(0, silah_beklemeleri.get(o['silah'], 3) - (su_an - o['son_ates']))
+                    if gamepad_ates_basili(gp) and o['silah'] in ("tabanca", "pompali") and cd_kalan_gp == 0:
+                        aci = nisan_acisi(o['rect'].centerx, o['rect'].centery, gp, hedef=en_yakin)
+                        if o['silah'] == "tabanca":
+                            o['mermiler'].append({'rect': pygame.Rect(o['rect'].centerx, o['rect'].centery, 10, 10),
+                                                   'vx': math.cos(aci)*12, 'vy': math.sin(aci)*12, 'hasar': 10})
+                            shake_amount = 5
+                        else:
+                            for sapma in (-0.28, -0.14, 0, 0.14, 0.28):
+                                a2 = aci + sapma
+                                o['mermiler'].append({'rect': pygame.Rect(o['rect'].centerx, o['rect'].centery, 8, 8),
+                                                       'vx': math.cos(a2)*11, 'vy': math.sin(a2)*11, 'hasar': 6})
+                            shake_amount = 14
+                        o['son_ates'] = su_an
                         if ses_atis: ses_atis.play()
-                        break
-            cd_kalan2 = max(0, silah_beklemeleri.get(p2['silah'], 3) - (su_an - p2['son_ates']))
-            if gamepad_ates_basili(gp2) and p2['silah'] in ("tabanca", "pompali") and cd_kalan2 == 0:
-                aci = nisan_acisi(p2['rect'].centerx, p2['rect'].centery, gp2, hedef=(p1['rect'].centerx, p1['rect'].centery))
-                ates_et(p2, aci, "P1")
-            if p2['silah'] == "taramali" and gamepad_ates_basili(gp2) and cd_kalan2 == 0:
-                aci = nisan_acisi(p2['rect'].centerx, p2['rect'].centery, gp2, hedef=(p1['rect'].centerx, p1['rect'].centery))
-                ates_et(p2, aci, "P1")
-            gp_hareket2 = gamepad_hareket_x(gp2)
-            if gp_hareket2 < 0: p2['rect'].x -= 5
-            if gp_hareket2 > 0: p2['rect'].x += 5
-            p2['rect'].x = max(0, min(EN - 30, p2['rect'].x))
-            p2['y_hiz'] += 0.8; p2['rect'].y += p2['y_hiz']
-            p2['yerde'] = False
-            for p in platformlar:
-                if p2['rect'].colliderect(p) and p2['y_hiz'] > 0:
-                    p2['rect'].bottom, p2['y_hiz'], p2['yerde'] = p.top, 0, True
-            if p2['rect'].y > BOY + 100: p2['rect'].x, p2['rect'].y, p2['y_hiz'] = EN - 130, 500, 0
+                        parcacik_ekle(o['rect'].centerx, o['rect'].centery, TURKUAZ, 5)
 
-            # --- mermi hareketleri + çarpışmalar ---
-            for o, hedef in ((p1, p2), (p2, p1)):
+                    if o['silah'] == "taramali":
+                        cd_kalan = max(0, silah_beklemeleri.get(o['silah'], 3) - (su_an - o['son_ates']))
+                        if gamepad_ates_basili(gp) and cd_kalan == 0:
+                            aci = nisan_acisi(o['rect'].centerx, o['rect'].centery, gp, hedef=en_yakin)
+                            o['mermiler'].append({'rect': pygame.Rect(o['rect'].centerx, o['rect'].centery, 8, 8),
+                                                   'vx': math.cos(aci)*13, 'vy': math.sin(aci)*13, 'hasar': 4})
+                            o['son_ates'] = su_an; shake_amount = 3
+
+                    gp_hareket = gamepad_hareket_x(gp)
+                    if gp_hareket < 0: o['rect'].x -= 5
+                    if gp_hareket > 0: o['rect'].x += 5
+                else:
+                    tus = pygame.key.get_pressed()
+                    if o['silah'] == "taramali" and pygame.mouse.get_pressed()[0]:
+                        cd_kalan = max(0, silah_beklemeleri.get(o['silah'], 3) - (su_an - o['son_ates']))
+                        if cd_kalan == 0:
+                            aci = nisan_acisi(o['rect'].centerx, o['rect'].centery, None, 0, ham_fare=True)
+                            o['mermiler'].append({'rect': pygame.Rect(o['rect'].centerx, o['rect'].centery, 8, 8),
+                                                   'vx': math.cos(aci)*13, 'vy': math.sin(aci)*13, 'hasar': 4})
+                            o['son_ates'] = su_an; shake_amount = 3
+                    if tus[pygame.K_a]: o['rect'].x -= 5
+                    if tus[pygame.K_d]: o['rect'].x += 5
+
+                o['rect'].x = max(0, min(EN - 30, o['rect'].x))
+                o['y_hiz'] += 0.8; o['rect'].y += o['y_hiz']
+                o['yerde'] = False
+                for p in platformlar:
+                    if o['rect'].colliderect(p) and o['y_hiz'] > 0:
+                        o['rect'].bottom, o['y_hiz'], o['yerde'] = p.top, 0, True
+                if o['rect'].y > BOY + 100:
+                    o['rect'].x, o['rect'].y, o['y_hiz'] = PVP_SPAWN_X[oyuncular.index(o) % 4], 400, 0
+
+            # --- mermiler: hareket + doğrudan çarpışma kontrolü (ağ yok, hepsi anlık) ---
+            for o in oyuncular:
                 for m in o['mermiler'][:]:
                     m['rect'].x += m['vx']; m['rect'].y += m['vy']
                     if m['rect'].x < -20 or m['rect'].x > EN + 20 or m['rect'].y < -20 or m['rect'].y > BOY + 20:
                         o['mermiler'].remove(m); continue
-                    if m['rect'].colliderect(hedef['rect']):
-                        o['mermiler'].remove(m)
-                        hedef['can'] -= m['hasar']
-                        shake_amount = 10
-                        parcacik_ekle(hedef['rect'].centerx, hedef['rect'].centery, PARLAK_KIRMIZI, 10)
-                        if hedef['can'] <= 0:
-                            kazandi = 1 if hedef is p2 else 2
+                    for hedef in oyuncular:
+                        if hedef is o or hedef['olu']: continue
+                        if m['rect'].colliderect(hedef['rect']):
+                            o['mermiler'].remove(m)
+                            hedef['can'] -= m['hasar']
+                            shake_amount = 10
+                            parcacik_ekle(hedef['rect'].centerx, hedef['rect'].centery, PARLAK_KIRMIZI, 10)
+                            if hedef['can'] <= 0:
+                                hedef['can'] = 0; hedef['olu'] = True
+                            break
+
+            hayatta = [o for o in oyuncular if not o['olu']]
+            if len(hayatta) <= 1:
+                kazandi = hayatta[0] if hayatta else None
 
         # --- ÇİZİM ---
         ekran.fill(SIYAH)
-        for p in platformlar: pygame.draw.rect(ekran, (90, 20, 20), p)
+        for p in platformlar: pygame.draw.rect(ekran, (60, 20, 60), p)
         parcacik_guncelle()
 
-        if resim_yuklendi: ekran.blit(V1_GORSEL, (p1['rect'].x, p1['rect'].y))
-        else: pygame.draw.rect(ekran, YESIL, p1['rect'])
-        if resim2_yuklendi: ekran.blit(V2_GORSEL, (p2['rect'].x, p2['rect'].y))
-        else: pygame.draw.rect(ekran, TURKUAZ, p2['rect'])
-        for m in p1['mermiler']: pygame.draw.rect(ekran, SARI, m['rect'])
-        for m in p2['mermiler']: pygame.draw.rect(ekran, PARLAK_KIRMIZI, m['rect'])
+        for o in oyuncular:
+            if o['olu']: continue
+            pygame.draw.rect(ekran, o['renk'], o['rect'])
+            isim_y = font_ui.render(o['ad'], True, o['renk'])
+            ekran.blit(isim_y, (o['rect'].centerx - isim_y.get_width()//2, o['rect'].top - 18))
+            pygame.draw.rect(ekran, GRI, (o['rect'].x - 5, o['rect'].y - 30, 40, 6))
+            pygame.draw.rect(ekran, PARLAK_KIRMIZI, (o['rect'].x - 5, o['rect'].y - 30, 40 * max(0, o['can']) / 100, 6))
+            for m in o['mermiler']: pygame.draw.rect(ekran, o['renk'], m['rect'])
 
-        # Parry menzil halkası: sadece bir mermi menzile (parry mesafesinin biraz dışına) girince görünsün
-        if kazandi is None:
-            for m in p2['mermiler']:
-                if math.hypot(m['rect'].centerx - p1['rect'].centerx, m['rect'].centery - p1['rect'].centery) <= parry_radius * 1.6:
-                    pygame.draw.circle(ekran, SARI, p1['rect'].center, parry_radius, 1)
-                    break
-            for m in p1['mermiler']:
-                if math.hypot(m['rect'].centerx - p2['rect'].centerx, m['rect'].centery - p2['rect'].centery) <= parry_radius * 1.6:
-                    pygame.draw.circle(ekran, SARI, p2['rect'].center, parry_radius, 1)
-                    break
+        y_tablo = 20
+        for o in oyuncular:
+            durum_yazi = f"{o['ad']}" + (" — elendi" if o['olu'] else f" ({o['silah'][:3].upper()})")
+            t = font_ui.render(durum_yazi, True, o['renk'])
+            ekran.blit(t, (EN - t.get_width() - 20, y_tablo))
+            y_tablo += 20
 
-        pygame.draw.rect(ekran, GRI, (20, 20, 200, 16))
-        pygame.draw.rect(ekran, YESIL, (20, 20, 200 * max(0, p1['can']) / 100, 16))
-        ekran.blit(font_ui.render("OYUNCU 1", True, YESIL), (20, 40))
-        pygame.draw.rect(ekran, GRI, (EN - 220, 20, 200, 16))
-        pygame.draw.rect(ekran, TURKUAZ, (EN - 220, 20, 200 * max(0, p2['can']) / 100, 16))
-        ekran.blit(font_ui.render("OYUNCU 2", True, TURKUAZ), (EN - 220, 40))
-
-        ipucu = font_ui.render(f"P1 SİLAH: {SILAH_ISIMLERI.get(p1['silah'])}   P2 SİLAH: {SILAH_ISIMLERI.get(p2['silah'])}", True, SARI)
-        ekran.blit(ipucu, (EN//2 - ipucu.get_width()//2, BOY - 30))
+        ipucu = font_ui.render("F: PARRY  |  1/2/3: Silah  |  R: Tekrar Oyna (maç bitince)", True, GRI)
+        ekran.blit(ipucu, (EN//2 - ipucu.get_width()//2, BOY - 26))
 
         if kazandi is not None:
-            t = font_baslik.render(f"OYUNCU {kazandi} KAZANDI!", True, (YESIL if kazandi == 1 else TURKUAZ))
-            ekran.blit(t, (EN//2 - t.get_width()//2, 230))
+            metin = f"{kazandi['ad']} KAZANDI!" if kazandi else "BERABERE!"
+            renk_k = kazandi['renk'] if kazandi else BEYAZ
+            t = font_baslik.render(metin, True, renk_k)
+            ekran.blit(t, (EN // 2 - t.get_width() // 2, 230))
             ip2 = font_ui.render("R: Tekrar Oyna   ESC: Ana Menü", True, GRI)
-            ekran.blit(ip2, (EN//2 - ip2.get_width()//2, 300))
+            ekran.blit(ip2, (EN // 2 - ip2.get_width() // 2, 300))
 
         scanline_ciz(); ekrani_guncelle(); saat.tick(60)
-
 
 def yerel_futbol_dongusu(sema):
     """Aynı bilgisayarda, tek pencerede 2 kişilik futbol. Ağ bağlantısı YOK — top fiziği
@@ -2918,6 +3096,416 @@ def yerel_futbol_dongusu(sema):
             ekran.blit(t, (EN//2 - t.get_width()//2, 230))
             ip2 = font_ui.render("R: Tekrar Oyna   ESC: Ana Menu", True, GRI)
             ekran.blit(ip2, (EN//2 - ip2.get_width()//2, 300))
+
+        scanline_ciz(); ekrani_guncelle(); saat.tick(60)
+
+
+def pvp_alici_thread(conn, kutu):
+    """N-kişilik PvP düello için alıcı thread. Gelen her mesajı gönderenin adına göre
+    kutu'daki ilgili yapılara işler. mp_alici_thread'den farklı olarak TEK bir 'rakip'
+    değil, adla eşlenen BİRDEN FAZLA rakip takip ediyor."""
+    try:
+        dosya = conn.makefile('r')
+        for satir in dosya:
+            satir = satir.strip()
+            if not satir:
+                continue
+            try:
+                veri = json.loads(satir)
+            except Exception:
+                continue
+
+            if veri.get('sys') == 'rakip_ayrildi':
+                kutu.setdefault('ayrilanlar', set()).add(veri.get('ayrilan_ad', '?'))
+                continue
+
+            tip = veri.get('t')
+            kaynak = veri.get('ad')
+            if tip == 'pos' and kaynak:
+                d = kutu['oyuncular'].setdefault(kaynak, {})
+                d['x'] = veri.get('x', d.get('x', 0))
+                d['y'] = veri.get('y', d.get('y', 0))
+                d['can'] = veri.get('can', d.get('can', 100))
+            elif tip == 'atis' and kaynak:
+                kutu.setdefault('gelen_mermiler', []).append(veri)
+            elif tip == 'hit':
+                if veri.get('hedef_ad') == KULLANICI_ADI:
+                    kutu['gelen_hasar'] = kutu.get('gelen_hasar', 0) + veri.get('dmg', 0)
+            elif tip == 'oldu' and kaynak:
+                kutu.setdefault('olenler', set()).add(kaynak)
+            elif tip == 'rematch' and kaynak:
+                kutu.setdefault('rematch_hazirlar', set()).add(kaynak)
+    except Exception:
+        pass
+    kutu['baglanti_koptu'] = True
+
+
+PVP_SPAWN_X = [80, EN - 110, EN // 2 - 100, EN // 2 + 70]
+
+
+def duello_pvp_dongusu(conn, kendi_indeks, adlar):
+    """2-4 kişilik PvP düello. Host/client ayrımı YOK — her oyuncu kendi sağlığından
+    ve mermilerinden yetkilidir (host-authoritative bir top/durum yok, düello simetrik).
+    Kazanan: ayakta kalan son oyuncu."""
+    global shake_amount
+    conn.settimeout(None)
+    diger_adlar = [a for i, a in enumerate(adlar) if i != kendi_indeks]
+    kutu = {'oyuncular': {a: {'x': PVP_SPAWN_X[i % 4], 'y': 500, 'can': 100} for i, a in enumerate(adlar) if i != kendi_indeks},
+            'gelen_mermiler': [], 'gelen_hasar': 0, 'olenler': set(), 'ayrilanlar': set(), 'baglanti_koptu': False}
+    threading.Thread(target=pvp_alici_thread, args=(conn, kutu), daemon=True).start()
+
+    zemin = pygame.Rect(0, 550, EN, 50)
+    platformlar = [zemin, pygame.Rect(90, 420, 160, 20), pygame.Rect(550, 420, 160, 20),
+                   pygame.Rect(300, 320, 200, 20), pygame.Rect(60, 220, 140, 20), pygame.Rect(600, 220, 140, 20)]
+
+    oyuncu = pygame.Rect(PVP_SPAWN_X[kendi_indeks % 4], 500, 30, 30)
+    oyuncu_y_hiz = 0; oyuncu_yerde = False
+    son_ziplama_girdisi = 0
+    can = 100
+    olu = False
+    mermiler = []
+    rakip_gorseller = {a: {'x': float(v['x']), 'y': float(v['y'])} for a, v in kutu['oyuncular'].items()}
+
+    secili_silah = "tabanca"
+    silah_beklemeleri = {"tabanca": 3, "taramali": 0.12, "pompali": 1.1}
+    son_ates = 0
+    parry_radius = 65
+    SILAH_SIRASI = ["tabanca", "taramali", "pompali"]
+
+    gp_ziplama_basili_onceki = False
+    gp_ates_basili_onceki = False
+    gp_parry_basili_onceki = False
+    gp_silah_lb_onceki, gp_silah_rb_onceki = False, False
+
+    renkler_havuzu = [YESIL, TURKUAZ, MOR, SARI]
+    renkler = {a: renkler_havuzu[i % 4] for i, a in enumerate(adlar)}
+    kazandi = None  # None: devam, True: kazandın, False: kaybettin/hâlâ izliyorsun
+    kazanan_ad = None
+    kendi_rematch_hazir = False
+    kutu['rematch_hazirlar'] = set()
+
+    muzik_cal("oyun1.mp3")
+
+    while True:
+        su_an = time.time()
+        gp = gamepad_al()
+        f_parry_tetiklendi = False
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT: pygame.quit(); sys.exit()
+            if event.type == pygame.KEYDOWN and event.key == pygame.K_F11: tam_ekran_ac_kapa()
+            if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+                try: conn.close()
+                except Exception: pass
+                return
+            if kazandi is not None and not kendi_rematch_hazir and event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                btn_rematch = pygame.Rect(EN//2 - 110, 290, 220, 44)
+                if btn_rematch.collidepoint(fare_konumu()):
+                    kendi_rematch_hazir = True
+                    try: conn.sendall((json.dumps({'t': 'rematch', 'ad': KULLANICI_ADI}) + "\n").encode())
+                    except Exception: kutu['baglanti_koptu'] = True
+            if not olu and kazandi is None and event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_w and su_an - son_ziplama_girdisi > 0.1:
+                    if oyuncu_yerde: oyuncu_y_hiz, oyuncu_yerde = -15, False
+                    son_ziplama_girdisi = su_an
+                if event.key == pygame.K_1: secili_silah = "tabanca"
+                if event.key == pygame.K_2: secili_silah = "taramali"
+                if event.key == pygame.K_3: secili_silah = "pompali"
+                if event.key == pygame.K_f:
+                    f_parry_tetiklendi = True
+            if not olu and kazandi is None and event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and secili_silah in ("tabanca", "pompali"):
+                cd_kalan = max(0, silah_beklemeleri.get(secili_silah, 3) - (su_an - son_ates))
+                if cd_kalan == 0:
+                    aci = nisan_acisi(oyuncu.centerx, oyuncu.centery, None, 0, ham_fare=False)
+                    if secili_silah == "tabanca":
+                        vx, vy = math.cos(aci) * 12, math.sin(aci) * 12
+                        mermiler.append({'rect': pygame.Rect(oyuncu.centerx, oyuncu.centery, 10, 10), 'vx': vx, 'vy': vy, 'hasar': 10})
+                        try: conn.sendall((json.dumps({'t': 'atis', 'ad': KULLANICI_ADI, 'x': oyuncu.centerx, 'y': oyuncu.centery, 'vx': vx, 'vy': vy}) + "\n").encode())
+                        except Exception: kutu['baglanti_koptu'] = True
+                        shake_amount = 5
+                    else:
+                        for sapma in (-0.28, -0.14, 0, 0.14, 0.28):
+                            a2 = aci + sapma
+                            vx, vy = math.cos(a2) * 11, math.sin(a2) * 11
+                            mermiler.append({'rect': pygame.Rect(oyuncu.centerx, oyuncu.centery, 8, 8), 'vx': vx, 'vy': vy, 'hasar': 6})
+                            try: conn.sendall((json.dumps({'t': 'atis', 'ad': KULLANICI_ADI, 'x': oyuncu.centerx, 'y': oyuncu.centery, 'vx': vx, 'vy': vy}) + "\n").encode())
+                            except Exception: kutu['baglanti_koptu'] = True
+                        shake_amount = 14
+                    son_ates = su_an
+                    if ses_atis: ses_atis.play()
+                    parcacik_ekle(oyuncu.centerx, oyuncu.centery, TURKUAZ, 5)
+
+        # --- Rakiplerin görsel konumlarını yumuşat ---
+        for ad, veri in kutu['oyuncular'].items():
+            g = rakip_gorseller.setdefault(ad, {'x': float(veri['x']), 'y': float(veri['y'])})
+            g['x'] += (veri['x'] - g['x']) * 0.25
+            g['y'] += (veri['y'] - g['y']) * 0.25
+
+        # --- Gelen mermileri (rakiplerden) işle: hem görsel hem çarpışma ---
+        yeni_mermiler = kutu.get('gelen_mermiler')
+        if yeni_mermiler:
+            for vm in yeni_mermiler:
+                gonderen = vm.get('ad', '?')
+                if gonderen == KULLANICI_ADI:
+                    continue
+                mermiler_listesi = kutu.setdefault('_rakip_mermi_listeleri', {}).setdefault(gonderen, [])
+                mermiler_listesi.append({'rect': pygame.Rect(int(vm.get('x', 0)), int(vm.get('y', 0)), 10, 10),
+                                          'vx': vm.get('vx', 0), 'vy': vm.get('vy', 0), 'sahibi': gonderen})
+            kutu['gelen_mermiler'] = []
+
+        tum_rakip_mermiler = []
+        for gonderen, liste in kutu.get('_rakip_mermi_listeleri', {}).items():
+            for m in liste[:]:
+                m['rect'].x += m['vx']; m['rect'].y += m['vy']
+                if m['rect'].x < -20 or m['rect'].x > EN + 20 or m['rect'].y < -20 or m['rect'].y > BOY + 20:
+                    liste.remove(m); continue
+                if not olu and kazandi is None and m['rect'].colliderect(oyuncu):
+                    liste.remove(m)
+                    parcacik_ekle(oyuncu.centerx, oyuncu.centery, PARLAK_KIRMIZI, 10)
+                    continue
+                tum_rakip_mermiler.append(m)
+
+        if f_parry_tetiklendi and not olu and kazandi is None:
+            for m in tum_rakip_mermiler:
+                mesafe = math.hypot(m['rect'].centerx - oyuncu.centerx, m['rect'].centery - oyuncu.centery)
+                if mesafe <= parry_radius:
+                    liste = kutu.get('_rakip_mermi_listeleri', {}).get(m['sahibi'], [])
+                    if m in liste: liste.remove(m)
+                    m['vx'] *= -2.2; m['vy'] *= -2.2
+                    mermiler.append({'rect': m['rect'], 'vx': m['vx'], 'vy': m['vy'], 'hasar': 15})
+                    shake_amount = 15
+                    parcacik_ekle(m['rect'].centerx, m['rect'].centery, SARI, 20)
+                    if ses_atis: ses_atis.play()
+                    break
+
+        # --- Kendi mermilerim: hareket + rakiplere çarpışma ---
+        for m in mermiler[:]:
+            m['rect'].x += m['vx']; m['rect'].y += m['vy']
+            if m['rect'].x < -20 or m['rect'].x > EN + 20 or m['rect'].y < -20 or m['rect'].y > BOY + 20:
+                mermiler.remove(m); continue
+            for ad in diger_adlar:
+                if ad in kutu.get('olenler', set()) or ad in kutu.get('ayrilanlar', set()):
+                    continue
+                g = rakip_gorseller.get(ad)
+                if not g: continue
+                rakip_rect = pygame.Rect(int(g['x']), int(g['y']), 30, 30)
+                if m['rect'].colliderect(rakip_rect):
+                    mermiler.remove(m)
+                    try: conn.sendall((json.dumps({'t': 'hit', 'ad': KULLANICI_ADI, 'hedef_ad': ad, 'dmg': m['hasar']}) + "\n").encode())
+                    except Exception: kutu['baglanti_koptu'] = True
+                    parcacik_ekle(rakip_rect.centerx, rakip_rect.centery, SARI, 10)
+                    shake_amount = 6
+                    break
+
+        # --- Kendi canım: hasar al ---
+        if kutu.get('gelen_hasar', 0) > 0 and not olu and kazandi is None:
+            can -= kutu['gelen_hasar']
+            kutu['gelen_hasar'] = 0
+            shake_amount = 12
+            if can <= 0:
+                can = 0; olu = True
+                try: conn.sendall((json.dumps({'t': 'oldu', 'ad': KULLANICI_ADI}) + "\n").encode())
+                except Exception: pass
+
+        # --- Kazanma kontrolü: ayakta kalan tek kişi kim? ---
+        if kazandi is None:
+            olu_kumesi = set(kutu.get('olenler', set())) | set(kutu.get('ayrilanlar', set()))
+            hayatta_kalanlar = [a for a in adlar if a not in olu_kumesi and not (a == KULLANICI_ADI and olu)]
+            if len(hayatta_kalanlar) <= 1:
+                if hayatta_kalanlar and hayatta_kalanlar[0] == KULLANICI_ADI:
+                    kazandi = True; kazanan_ad = KULLANICI_ADI
+                elif hayatta_kalanlar:
+                    kazandi = False; kazanan_ad = hayatta_kalanlar[0]
+                else:
+                    kazandi = False; kazanan_ad = None  # herkes aynı anda elendi
+
+        if kutu.get('baglanti_koptu'):
+            baglanti_koptu_ekrani()
+            try: conn.close()
+            except Exception: pass
+            return
+
+        # --- İkisi/herkes rematch'e hazırsa maçı yerinde sıfırla ---
+        if kazandi is not None and kendi_rematch_hazir:
+            aktif_adlar = [a for a in adlar if a not in kutu.get('ayrilanlar', set())]
+            hazirlar = kutu.get('rematch_hazirlar', set()) & set(aktif_adlar)
+            if len(hazirlar) + 1 >= len(aktif_adlar):  # +1: kendim
+                oyuncu.x, oyuncu.y = PVP_SPAWN_X[kendi_indeks % 4], 500
+                oyuncu_y_hiz = 0; oyuncu_yerde = False
+                can = 100; olu = False
+                mermiler = []
+                secili_silah = "tabanca"
+                kazandi = None; kazanan_ad = None
+                kendi_rematch_hazir = False
+                kutu['rematch_hazirlar'] = set()
+                kutu['olenler'] = set()
+                kutu['gelen_hasar'] = 0
+                for ad in diger_adlar:
+                    kutu['oyuncular'][ad] = {'x': PVP_SPAWN_X[adlar.index(ad) % 4], 'y': 500, 'can': 100}
+                    rakip_gorseller[ad] = {'x': float(PVP_SPAWN_X[adlar.index(ad) % 4]), 'y': 500.0}
+
+        # --- Hareket + gamepad (canlıysam) ---
+        if not olu and kazandi is None:
+            gp_zipla_tetik, gp_ziplama_basili_onceki = gamepad_ziplama_tetiklendi(gp, gp_ziplama_basili_onceki)
+            if gp_zipla_tetik and su_an - son_ziplama_girdisi > 0.1:
+                if oyuncu_yerde: oyuncu_y_hiz, oyuncu_yerde = -15, False
+                son_ziplama_girdisi = su_an
+
+            gp_silah_yon, gp_silah_lb_onceki, gp_silah_rb_onceki = gamepad_silah_degistir_tetiklendi(gp, gp_silah_lb_onceki, gp_silah_rb_onceki)
+            if gp_silah_yon != 0:
+                idx = (SILAH_SIRASI.index(secili_silah) + gp_silah_yon) % len(SILAH_SIRASI)
+                secili_silah = SILAH_SIRASI[idx]
+
+            gp_parry_tetik, gp_parry_basili_onceki = gamepad_parry_tetiklendi(gp, gp_parry_basili_onceki)
+            if gp_parry_tetik:
+                for m in tum_rakip_mermiler:
+                    mesafe = math.hypot(m['rect'].centerx - oyuncu.centerx, m['rect'].centery - oyuncu.centery)
+                    if mesafe <= parry_radius:
+                        liste = kutu.get('_rakip_mermi_listeleri', {}).get(m['sahibi'], [])
+                        if m in liste: liste.remove(m)
+                        m['vx'] *= -2.2; m['vy'] *= -2.2
+                        mermiler.append({'rect': m['rect'], 'vx': m['vx'], 'vy': m['vy'], 'hasar': 15})
+                        shake_amount = 15
+                        parcacik_ekle(m['rect'].centerx, m['rect'].centery, SARI, 20)
+                        if ses_atis: ses_atis.play()
+                        break
+
+            en_yakin = None
+            en_yakin_mesafe = None
+            for ad in diger_adlar:
+                if ad in kutu.get('olenler', set()) or ad in kutu.get('ayrilanlar', set()): continue
+                g = rakip_gorseller.get(ad)
+                if not g: continue
+                mesafe = math.hypot(g['x'] - oyuncu.centerx, g['y'] - oyuncu.centery)
+                if en_yakin_mesafe is None or mesafe < en_yakin_mesafe:
+                    en_yakin, en_yakin_mesafe = (g['x'], g['y']), mesafe
+
+            cd_kalan_gp = max(0, silah_beklemeleri.get(secili_silah, 3) - (su_an - son_ates))
+            if gamepad_ates_basili(gp) and secili_silah in ("tabanca", "pompali") and cd_kalan_gp == 0:
+                aci = nisan_acisi(oyuncu.centerx, oyuncu.centery, gp, hedef=en_yakin)
+                if secili_silah == "tabanca":
+                    vx, vy = math.cos(aci) * 12, math.sin(aci) * 12
+                    mermiler.append({'rect': pygame.Rect(oyuncu.centerx, oyuncu.centery, 10, 10), 'vx': vx, 'vy': vy, 'hasar': 10})
+                    try: conn.sendall((json.dumps({'t': 'atis', 'ad': KULLANICI_ADI, 'x': oyuncu.centerx, 'y': oyuncu.centery, 'vx': vx, 'vy': vy}) + "\n").encode())
+                    except Exception: kutu['baglanti_koptu'] = True
+                    shake_amount = 5
+                else:
+                    for sapma in (-0.28, -0.14, 0, 0.14, 0.28):
+                        a2 = aci + sapma
+                        vx, vy = math.cos(a2) * 11, math.sin(a2) * 11
+                        mermiler.append({'rect': pygame.Rect(oyuncu.centerx, oyuncu.centery, 8, 8), 'vx': vx, 'vy': vy, 'hasar': 6})
+                        try: conn.sendall((json.dumps({'t': 'atis', 'ad': KULLANICI_ADI, 'x': oyuncu.centerx, 'y': oyuncu.centery, 'vx': vx, 'vy': vy}) + "\n").encode())
+                        except Exception: kutu['baglanti_koptu'] = True
+                    shake_amount = 14
+                son_ates = su_an
+                if ses_atis: ses_atis.play()
+                parcacik_ekle(oyuncu.centerx, oyuncu.centery, TURKUAZ, 5)
+
+            if secili_silah == "taramali":
+                cd_kalan = max(0, silah_beklemeleri.get(secili_silah, 3) - (su_an - son_ates))
+                basili = pygame.mouse.get_pressed()[0] or gamepad_ates_basili(gp)
+                if basili and cd_kalan == 0:
+                    aci = nisan_acisi(oyuncu.centerx, oyuncu.centery, gp, hedef=en_yakin)
+                    vx, vy = math.cos(aci) * 13, math.sin(aci) * 13
+                    mermiler.append({'rect': pygame.Rect(oyuncu.centerx, oyuncu.centery, 8, 8), 'vx': vx, 'vy': vy, 'hasar': 4})
+                    try: conn.sendall((json.dumps({'t': 'atis', 'ad': KULLANICI_ADI, 'x': oyuncu.centerx, 'y': oyuncu.centery, 'vx': vx, 'vy': vy}) + "\n").encode())
+                    except Exception: kutu['baglanti_koptu'] = True
+                    son_ates = su_an; shake_amount = 3
+
+            tus = pygame.key.get_pressed()
+            gp_hareket = gamepad_hareket_x(gp)
+            if tus[pygame.K_a] or gp_hareket < 0: oyuncu.x -= 5
+            if tus[pygame.K_d] or gp_hareket > 0: oyuncu.x += 5
+            oyuncu.x = max(0, min(EN - 30, oyuncu.x))
+            oyuncu_y_hiz += 0.8; oyuncu.y += oyuncu_y_hiz
+            oyuncu_yerde = False
+            for p in platformlar:
+                if oyuncu.colliderect(p) and oyuncu_y_hiz > 0:
+                    oyuncu.bottom, oyuncu_y_hiz, oyuncu_yerde = p.top, 0, True
+            if oyuncu.y > BOY + 100:
+                oyuncu.x, oyuncu.y, oyuncu_y_hiz = PVP_SPAWN_X[kendi_indeks % 4], 400, 0
+
+        try:
+            conn.sendall((json.dumps({'t': 'pos', 'ad': KULLANICI_ADI, 'x': oyuncu.x, 'y': oyuncu.y, 'can': can}) + "\n").encode())
+        except Exception:
+            kutu['baglanti_koptu'] = True
+
+        # --- ÇİZİM ---
+        ekran.fill(SIYAH)
+        for p in platformlar: pygame.draw.rect(ekran, (60, 20, 60), p)
+        parcacik_guncelle()
+
+        if not olu:
+            if resim_yuklendi: ekran.blit(V1_GORSEL, (oyuncu.x, oyuncu.y))
+            else: pygame.draw.rect(ekran, renkler.get(KULLANICI_ADI, YESIL), oyuncu)
+            isim_y = font_ui.render(KULLANICI_ADI, True, renkler.get(KULLANICI_ADI, YESIL))
+            ekran.blit(isim_y, (oyuncu.centerx - isim_y.get_width()//2, oyuncu.top - 18))
+
+        for ad in diger_adlar:
+            if ad in kutu.get('olenler', set()) or ad in kutu.get('ayrilanlar', set()):
+                continue
+            g = rakip_gorseller.get(ad)
+            if not g: continue
+            r = pygame.Rect(int(g['x']), int(g['y']), 30, 30)
+            if resim2_yuklendi: ekran.blit(V2_GORSEL, (r.x, r.y))
+            else: pygame.draw.rect(ekran, renkler.get(ad, TURKUAZ), r)
+            isim_y = font_ui.render(ad, True, renkler.get(ad, TURKUAZ))
+            ekran.blit(isim_y, (r.centerx - isim_y.get_width()//2, r.top - 18))
+            can_r = kutu['oyuncular'].get(ad, {}).get('can', 100)
+            pygame.draw.rect(ekran, GRI, (r.x - 5, r.y - 30, 40, 6))
+            pygame.draw.rect(ekran, PARLAK_KIRMIZI, (r.x - 5, r.y - 30, 40 * max(0, can_r) / 100, 6))
+
+        for m in mermiler: pygame.draw.rect(ekran, SARI, m['rect'])
+        for m in tum_rakip_mermiler: pygame.draw.rect(ekran, PARLAK_KIRMIZI, m['rect'])
+
+        # --- Sol üstte kendi can barım + sağda skor tablosu ---
+        pygame.draw.rect(ekran, GRI, (20, 20, 200, 16))
+        pygame.draw.rect(ekran, YESIL, (20, 20, 200 * max(0, can) / 100, 16))
+        ekran.blit(font_ui.render(KULLANICI_ADI, True, YESIL), (20, 40))
+
+        y_tablo = 20
+        for ad in adlar:
+            if ad == KULLANICI_ADI: durum_yazi = f"{ad} (SEN)"
+            elif ad in kutu.get('olenler', set()) or ad in kutu.get('ayrilanlar', set()): durum_yazi = f"{ad} — elendi"
+            else: durum_yazi = ad
+            renk_t = renkler.get(ad, BEYAZ)
+            t = font_ui.render(durum_yazi, True, renk_t)
+            ekran.blit(t, (EN - t.get_width() - 20, y_tablo))
+            y_tablo += 20
+
+        silah_hud = font_ui.render(f"SILAH: {SILAH_ISIMLERI.get(secili_silah,'TABANCA')}  [1][2][3]  |  F: PARRY", True, SARI)
+        ekran.blit(silah_hud, (20, BOY - 30))
+
+        if olu and kazandi is None:
+            t = font_baslik.render("ELENDİN — izliyorsun", True, PARLAK_KIRMIZI)
+            ekran.blit(t, (EN//2 - t.get_width()//2, 230))
+
+        if kazandi is True:
+            t = font_baslik.render("KAZANDIN!", True, YESIL)
+            ekran.blit(t, (EN // 2 - t.get_width() // 2, 230))
+        elif kazandi is False:
+            metin = f"{kazanan_ad} KAZANDI!" if kazanan_ad else "MAÇ BİTTİ"
+            t = font_baslik.render(metin, True, PARLAK_KIRMIZI)
+            ekran.blit(t, (EN // 2 - t.get_width() // 2, 230))
+        if kazandi is not None:
+            aktif_adlar = [a for a in adlar if a not in kutu.get('ayrilanlar', set())]
+            hazir_sayisi = len(kutu.get('rematch_hazirlar', set()) & set(aktif_adlar)) + (1 if kendi_rematch_hazir else 0)
+            if kendi_rematch_hazir:
+                bekleme = font_buton.render(f"Diğerleri bekleniyor... ({hazir_sayisi}/{len(aktif_adlar)})", True, SARI)
+                ekran.blit(bekleme, (EN//2 - bekleme.get_width()//2, 290))
+            else:
+                btn_rematch = pygame.Rect(EN//2 - 110, 290, 220, 44)
+                fare_son = fare_konumu()
+                hov = btn_rematch.collidepoint(fare_son)
+                rc = SARI if hov else BEYAZ
+                pygame.draw.rect(ekran, rc, btn_rematch, 2)
+                rt = font_buton.render("TEKRAR OYNA", True, rc)
+                ekran.blit(rt, (btn_rematch.centerx - rt.get_width()//2, btn_rematch.centery - 11))
+                if hazir_sayisi > 0:
+                    rh = font_ui.render(f"({hazir_sayisi}/{len(aktif_adlar)} hazır)", True, YESIL)
+                    ekran.blit(rh, (EN//2 - rh.get_width()//2, 340))
+            ip = font_ui.render("ESC: Ana Menü", True, GRI)
+            ekran.blit(ip, (EN // 2 - ip.get_width() // 2, 375))
 
         scanline_ciz(); ekrani_guncelle(); saat.tick(60)
 
