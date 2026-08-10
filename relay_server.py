@@ -1,15 +1,18 @@
 """
-ULTRAPARKOUR — Relay (Aktarıcı) Sunucu — Oda Sistemi Sürümü
-==============================================================
+ULTRAPARKOUR — Relay (Aktarıcı) Sunucu — N-Kişilik Lobi Sürümü
+==================================================================
 WebSocket üzerinden çalışır (Render gibi barındırma servisleri ham TCP'yi
-yönlendirmediği için). Artık sadece "oda kodu eşleştirme" değil, gerçek bir
-LOBİ SİSTEMİ var:
+yönlendirmediği için).
+
   - Oda oluşturma (isim + isteğe bağlı şifre + mod: duello/futbol)
+  - DÜELLO modu artık 2-4 KİŞİLİK bir lobi: oda kurucusu diğerlerinin
+    katılmasını bekler, katılanları canlı görür, istediği an "BAŞLAT" der.
+  - FUTBOL modu eskisi gibi 2 kişilik, ikinci kişi katılınca otomatik başlar.
   - Aktif odaların listesini isteme (Odaları Ara ekranı için)
   - Şifreli/şifresiz odaya katılma
-  - Bağlantı kurulduktan sonra: iki oyuncu arasında mesajları aynen aktarma
-    (pos/atis/hit/oldu/top/topat/vb — oyunun kendi protokolü, sunucu içeriğe
-    karışmaz, sadece kime ait olduğunu bilip diğerine iletir)
+  - Maç başladıktan sonra: her oyuncunun mesajı ODADAKİ DİĞER HERKESE
+    aynen aktarılır (pos/atis/hit/oldu/top/topat/vb — oyunun kendi
+    protokolü, sunucu içeriğe karışmaz, sadece gönderen dışında herkese iletir)
 
 Bulutta çalıştırmak için (Render vb.):
   - Bu dosyayı ve requirements.txt'i (içinde 'websockets' satırı olmalı) yükle
@@ -23,14 +26,19 @@ import time
 import websockets
 
 PORT = int(os.environ.get('PORT', 5555))
-PROTOKOL_SURUMU = 2  # ULTRAPARKOUR.py'deki MP_PROTOKOL_SURUMU ile eşleşmeli
+PROTOKOL_SURUMU = 3  # ULTRAPARKOUR.py'deki MP_PROTOKOL_SURUMU ile eşleşmeli (N-kişilik lobi ile arttı)
+
+MAKS_OYUNCU = {'duello': 4, 'futbol': 2}
+MIN_OYUNCU_BASLAT = 2
 
 # oda_adi -> {
 #   'sifre': str,              # "" ise şifresiz
 #   'mod': 'duello'|'futbol',
-#   'oyuncular': [websocket, websocket?],
-#   'adlar': [kullanici_adi, kullanici_adi?],
+#   'oyuncular': [websocket, ...],   # duello'da 2-4, futbol'da 2
+#   'adlar': [kullanici_adi, ...],
 #   'olusturulma': zaman damgası
+#   'basladi': bool,           # maç başladı mı (artık lobiye yeni katılım kabul edilmez)
+#   'baslat_event': asyncio.Event(),  # kurucu 'BAŞLAT' deyince / (futbolda) 2. kişi katılınca tetiklenir
 # }
 odalar = {}
 
@@ -42,21 +50,42 @@ async def gonder(ws, veri):
         pass
 
 
+async def herkese_gonder(oda, veri):
+    for c in oda['oyuncular']:
+        await gonder(c, veri)
+
+
+async def lobi_guncelle_yayinla(oda):
+    """Odadaki herkese güncel oyuncu listesini + kimin kurucu olduğunu gönderir."""
+    await herkese_gonder(oda, {
+        'sys': 'lobi_guncelle',
+        'adlar': oda['adlar'],
+        'oyuncu_sayisi': len(oda['oyuncular']),
+        'maks_oyuncu': MAKS_OYUNCU.get(oda['mod'], 2),
+        'min_baslat': MIN_OYUNCU_BASLAT,
+        'mod': oda['mod'],
+    })
+
+
 async def oda_listesi_gonder(ws):
     liste = []
     for ad, oda in odalar.items():
-        if len(oda['oyuncular']) < 2:  # sadece boş yer olan odalar listelensin
+        maks = MAKS_OYUNCU.get(oda['mod'], 2)
+        if not oda['basladi'] and len(oda['oyuncular']) < maks:  # sadece boş yer olan, başlamamış odalar listelensin
             liste.append({
                 'ad': ad,
                 'mod': oda['mod'],
                 'sifreli': bool(oda['sifre']),
                 'host': oda['adlar'][0] if oda['adlar'] else '?',
+                'oyuncu_sayisi': len(oda['oyuncular']),
+                'maks_oyuncu': maks,
             })
     await gonder(ws, {'sys': 'oda_listesi', 'odalar': liste})
 
 
 async def handler(websocket):
     oda_adi = None
+    kendi_indeks = None
     try:
         async for ilk_mesaj in websocket:
             try:
@@ -88,28 +117,29 @@ async def handler(websocket):
                 if istenen_ad in odalar:
                     await gonder(websocket, {'sys': 'oda_var'})
                     continue
+                mod = veri.get('mod', 'duello')
                 odalar[istenen_ad] = {
                     'sifre': str(veri.get('sifre', ''))[:24],
-                    'mod': veri.get('mod', 'duello'),
+                    'mod': mod,
                     'oyuncular': [websocket],
                     'adlar': [str(veri.get('kullanici_adi', 'Oyuncu'))[:16]],
                     'olusturulma': time.time(),
-                    'hazir_event': asyncio.Event(),
+                    'basladi': False,
+                    'baslat_event': asyncio.Event(),
                 }
                 oda_adi = istenen_ad
-                await gonder(websocket, {'sys': 'bekliyor'})
+                kendi_indeks = 0
+                await gonder(websocket, {'sys': 'bekliyor', 'kendi_indeks': 0})
 
-                # ÖNEMLİ DÜZELTME: kurucu burada eski haliyle "yeni mesaj bekle" döngüsünde kalıp
-                # rakip katılınca aktarım moduna hiç geçmiyordu (rakip görüyordu ama kurucunun
-                # kendi hareketleri sessizce yok sayılıyordu). Basit bir bekleme (polling) döngüsüyle
-                # rakip katılana ya da bağlantı kopana kadar bekliyoruz, sonra aktarım moduna geçiyoruz.
+                # Kurucu burada rakip(ler)i bekliyor. Basit bir bekleme (polling) döngüsüyle
+                # 'baslat_event' tetiklenene ya da bağlantı kopana kadar bekliyoruz.
                 while True:
                     if websocket.close_code is not None:
-                        return  # bağlantı koptu, finally bloğu temizleyecek
+                        return
                     if oda_adi not in odalar:
-                        return  # oda bir şekilde silindi (örn. temizleyici tarafından)
-                    if odalar[oda_adi]['hazir_event'].is_set():
-                        break  # rakip katıldı, aktarım moduna geç
+                        return
+                    if odalar[oda_adi]['baslat_event'].is_set():
+                        break
                     await asyncio.sleep(0.3)
                 break
 
@@ -119,23 +149,60 @@ async def handler(websocket):
                 if not oda:
                     await gonder(websocket, {'sys': 'oda_yok'})
                     continue
-                if len(oda['oyuncular']) >= 2:
+                if oda['basladi']:
+                    await gonder(websocket, {'sys': 'doldu'})  # maç zaten başladı, artık katılınamaz
+                    continue
+                maks = MAKS_OYUNCU.get(oda['mod'], 2)
+                if len(oda['oyuncular']) >= maks:
                     await gonder(websocket, {'sys': 'doldu'})
                     continue
                 if oda['sifre'] and oda['sifre'] != str(veri.get('sifre', '')):
                     await gonder(websocket, {'sys': 'sifre_yanlis'})
                     continue
+
                 oda['oyuncular'].append(websocket)
                 oda['adlar'].append(str(veri.get('kullanici_adi', 'Oyuncu'))[:16])
                 oda_adi = istenen_ad
-                # ikisine de "hazır" bilgisini (mod dahil) gönder — mod uyuşmazlığı olmasın diye
-                # mod HER ZAMAN odayı kuran (host) tarafından belirlenir
-                await gonder(oda['oyuncular'][0], {'sys': 'hazir', 'host': True, 'mod': oda['mod'], 'rakip_adi': oda['adlar'][1]})
-                await gonder(oda['oyuncular'][1], {'sys': 'hazir', 'host': False, 'mod': oda['mod'], 'rakip_adi': oda['adlar'][0]})
-                oda['hazir_event'].set()  # kurucunun bekleyişini sonlandır, o da aktarım moduna geçsin
-                break  # artık lobi mesajları bitti, aşağıdaki döngü ham aktarım yapacak
+                kendi_indeks = len(oda['oyuncular']) - 1
+                await gonder(websocket, {'sys': 'katildin', 'kendi_indeks': kendi_indeks, 'mod': oda['mod']})
 
-        # --- Bağlantı kuruldu: bundan sonra gelen her mesajı karşı tarafa aynen aktar ---
+                if oda['mod'] == 'futbol':
+                    # FUTBOL: eskisi gibi — 2. kişi katılınca anında başlar, lobi/BAŞLAT yok
+                    await gonder(oda['oyuncular'][0], {'sys': 'hazir', 'host': True, 'mod': oda['mod'], 'rakip_adi': oda['adlar'][1]})
+                    await gonder(oda['oyuncular'][1], {'sys': 'hazir', 'host': False, 'mod': oda['mod'], 'rakip_adi': oda['adlar'][0]})
+                    oda['basladi'] = True
+                    oda['baslat_event'].set()
+                    break
+
+                # DÜELLO: lobiye katıldı ama maç HENÜZ başlamadı — herkese güncel listeyi yayınla
+                await lobi_guncelle_yayinla(oda)
+
+                # Bu oyuncu da (kurucu değilse) 'baslat_event' tetiklenene kadar bekler
+                while True:
+                    if websocket.close_code is not None:
+                        return
+                    if oda_adi not in odalar:
+                        return
+                    if odalar[oda_adi]['baslat_event'].is_set():
+                        break
+                    await asyncio.sleep(0.3)
+                break
+
+            if tip == 'mac_baslat':
+                oda = odalar.get(oda_adi)
+                if not oda or oda['mod'] != 'duello':
+                    continue
+                if not oda['oyuncular'] or oda['oyuncular'][0] is not websocket:
+                    continue  # sadece kurucu başlatabilir
+                if len(oda['oyuncular']) < MIN_OYUNCU_BASLAT:
+                    await gonder(websocket, {'sys': 'hata', 'mesaj': f'En az {MIN_OYUNCU_BASLAT} kişi gerekli.'})
+                    continue
+                oda['basladi'] = True
+                await herkese_gonder(oda, {'sys': 'mac_basladi', 'adlar': oda['adlar']})
+                oda['baslat_event'].set()
+                break
+
+        # --- Maç başladı: bundan sonra gelen her mesajı odadaki DİĞER HERKESE aynen aktar ---
         if oda_adi and oda_adi in odalar:
             async for mesaj in websocket:
                 oda = odalar.get(oda_adi)
@@ -157,9 +224,16 @@ async def handler(websocket):
                 idx = oda['oyuncular'].index(websocket)
                 oda['oyuncular'].remove(websocket)
                 if idx < len(oda['adlar']):
-                    oda['adlar'].pop(idx)
-            for c in oda['oyuncular']:
-                await gonder(c, {'sys': 'rakip_ayrildi'})
+                    ayrilan_ad = oda['adlar'].pop(idx)
+                else:
+                    ayrilan_ad = '?'
+                if oda['basladi']:
+                    # Maç sırasında biri ayrıldı: kalanlara haber ver
+                    for c in oda['oyuncular']:
+                        await gonder(c, {'sys': 'rakip_ayrildi', 'ayrilan_ad': ayrilan_ad})
+                elif oda['oyuncular']:
+                    # Lobi aşamasında biri ayrıldı: güncel listeyi yayınla
+                    await lobi_guncelle_yayinla(oda)
             if not oda['oyuncular']:
                 del odalar[oda_adi]
         try:
@@ -169,13 +243,13 @@ async def handler(websocket):
 
 
 async def stale_oda_temizleyici():
-    """Uzun süre (15 dk) tek kişiyle rakip beklemiş ya da her nasılsa askıda kalmış
-    odaları düzenli aralıklarla temizler — 'kullanılmayan sunucu' birikmesini önler."""
+    """Uzun süre (15 dk) lobi aşamasında takılı kalmış (maç başlamamış) odaları
+    düzenli aralıklarla temizler — 'kullanılmayan sunucu' birikmesini önler."""
     while True:
-        await asyncio.sleep(120)  # 2 dakikada bir kontrol et
+        await asyncio.sleep(120)
         simdi = time.time()
         silinecekler = [ad for ad, oda in odalar.items()
-                         if len(oda['oyuncular']) < 2 and simdi - oda['olusturulma'] > 900]
+                         if not oda['basladi'] and simdi - oda['olusturulma'] > 900]
         for ad in silinecekler:
             oda = odalar.get(ad)
             if oda:
@@ -190,7 +264,7 @@ async def stale_oda_temizleyici():
 
 
 async def main():
-    print(f"[RELAY] Oda sistemi sunucusu {PORT} portunda dinliyor...")
+    print(f"[RELAY] N-kişilik lobi sunucusu {PORT} portunda dinliyor...")
     asyncio.create_task(stale_oda_temizleyici())
     async with websockets.serve(handler, "0.0.0.0", PORT, ping_interval=None):
         await asyncio.Future()
