@@ -131,17 +131,25 @@ async def handler(websocket):
                 kendi_indeks = 0
                 await gonder(websocket, {'sys': 'bekliyor', 'kendi_indeks': 0})
 
-                # Kurucu burada rakip(ler)i bekliyor. Basit bir bekleme (polling) döngüsüyle
-                # 'baslat_event' tetiklenene ya da bağlantı kopana kadar bekliyoruz.
-                while True:
-                    if websocket.close_code is not None:
-                        return
-                    if oda_adi not in odalar:
-                        return
-                    if odalar[oda_adi]['baslat_event'].is_set():
-                        break
-                    await asyncio.sleep(0.3)
-                break
+                if mod == 'duello':
+                    # ÖNEMLİ: Kurucu için AYRI bir bekleme (polling) döngüsü YOK — kurucu bu ana
+                    # 'async for' döngüsünde kalmaya devam ediyor. Çünkü kendi göndereceği
+                    # 'mac_baslat' mesajını okuyabilmesi lazım; ayrı bir bekleme döngüsüne
+                    # girseydi kendi mesajını hiç okumazdı (tam bu hatayı yaşamıştık).
+                    continue
+                else:
+                    # FUTBOL: kurucu kendisi hiçbir mesaj göndermez (sadece 2. kişiyi bekler),
+                    # bu yüzden burada eskisi gibi bir bekleme (polling) döngüsü GEREKLİ —
+                    # 2. kişi katılınca 'oda_katil' tarafı 'baslat_event'i tetikler.
+                    while True:
+                        if websocket.close_code is not None:
+                            return
+                        if oda_adi not in odalar:
+                            return
+                        if odalar[oda_adi]['baslat_event'].is_set():
+                            break
+                        await asyncio.sleep(0.3)
+                    break
 
             if tip == 'oda_katil':
                 istenen_ad = str(veri.get('oda_adi', '')).strip()[:24]
